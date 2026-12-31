@@ -1,4 +1,6 @@
-import { Plugin, TFile, Editor, moment, FrontMatterCache, MarkdownView, getFrontMatterInfo } from 'obsidian'
+import { Transaction } from '@codemirror/state'
+import { EditorView } from '@codemirror/view'
+import { Plugin, TFile, Editor, moment, FrontMatterCache, MarkdownFileInfo, MarkdownView, editorInfoField, getFrontMatterInfo } from 'obsidian'
 import { LogKeeperTab, DEFAULT_SETTINGS, LogKeeperSettings } from './settings'
 import { Moment } from 'moment'
 
@@ -31,29 +33,33 @@ export default class LogKeeperPlugin extends Plugin {
 		// This adds a settings tab so the user can configure various aspects of the plugin
 		this.addSettingTab(new LogKeeperTab(this.app, this))
 
-		// editor-change can fire for programmatic changes as well as user edits.
-		// To avoid feedback loops, we only react when a normalized content signature
-		// (content excluding the tracked frontmatter property) has changed.
-		this.registerEvent(this.app.workspace.on('editor-change', (editor, info) => {
-			if (!(info instanceof MarkdownView) || !info.file) {
+		// Only edits made on this device may arm a timestamp update. Reacting to
+		// content that Obsidian Sync wrote would make every device with the note
+		// open rewrite it, sending a new version back to the device being typed on.
+		this.registerEditorExtension(EditorView.updateListener.of((update) => {
+			if (!update.docChanged) {
 				return
 			}
-			void this.handleEditorContentChange(info.file, editor)
-		}))
 
-		// editor-change does not reliably fire on paste. We listen to
-		// editor-paste separately to cover clipboard actions. The paste event
-		// fires *before* the pasted content is inserted into the editor, so we
-		// defer the signature check to the next tick via setTimeout.
-		this.registerEvent(this.app.workspace.on('editor-paste', (evt, editor, info) => {
-			if (evt.defaultPrevented) {
+			const info = update.state.field(editorInfoField, false)
+			if (!info?.file || !info.editor) {
 				return
 			}
-			if (!(info instanceof MarkdownView) || !info.file) {
+
+			// Table cells in live preview are nested editors that share the note's
+			// info. Their edits are also dispatched to the note's own editor.
+			const content = update.state.doc.toString()
+			if (info.editor.getValue() !== content) {
 				return
 			}
-			const file = info.file
-			setTimeout(() => void this.handleEditorContentChange(file, editor), 0)
+
+			const isLocalEdit = update.transactions.some((transaction) =>
+				transaction.docChanged && this.isLocalTransaction(transaction, info, content))
+			if (!isLocalEdit) {
+				return
+			}
+
+			void this.handleEditorContentChange(info.file, info.editor)
 		}))
 
 		this.registerEvent(this.app.workspace.on('file-open', (file) => {
@@ -79,6 +85,31 @@ export default class LogKeeperPlugin extends Plugin {
 
 	async saveSettings() {
 		await this.saveData(this.settings)
+	}
+
+	/**
+	 * Obsidian tags every whole-document replacement with the user event 'set'.
+	 * That covers content loaded from disk (Sync, other apps, our own frontmatter
+	 * write), but also edits made in the Properties panel.
+	 */
+	private isLocalTransaction(transaction: Transaction, info: MarkdownFileInfo, content: string): boolean {
+		if (transaction.annotation(Transaction.remote)) {
+			return false
+		}
+		if (!transaction.isUserEvent('set')) {
+			return true
+		}
+		if (!(info instanceof MarkdownView)) {
+			return false
+		}
+
+		// When loading from disk, the view records the disk content in the
+		// undocumented 'lastSavedData' before updating the editor. A Properties
+		// edit reaches the editor first and is saved afterwards. If the field ever
+		// disappears, treat the change as external: a missed timestamp is better
+		// than a sync loop.
+		const { lastSavedData } = info as unknown as { lastSavedData?: unknown }
+		return typeof lastSavedData === 'string' && lastSavedData.replace(/\r\n?/g, '\n') !== content
 	}
 
 	private getFileState(filePath: string): FileState {
@@ -172,9 +203,12 @@ export default class LogKeeperPlugin extends Plugin {
 		}
 
 		if (currentSignature !== scheduledSignature) {
-			// The latest editor content changed since scheduling (e.g. more typing).
+			// The editor changed without another local user transaction after this
+			// update was scheduled (for example, Sync applied a remote edit). Do not
+			// turn that programmatic change into a new local write. A subsequent local
+			// edit will schedule its own update.
 			state.lastMeaningfulSignature = currentSignature
-			this.scheduleFrontmatterUpdate(file, currentSignature)
+			state.pendingSignature = undefined
 			return
 		}
 
